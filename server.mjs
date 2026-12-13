@@ -16,7 +16,8 @@
 // `key[i]`, values raw) and is passed to the store members verbatim.
 import http from 'node:http';
 import { URL } from 'node:url';
-import { apiRequest, rebuild, parseParams, oracleStats } from './lib/oracle.js';
+import { parseParams, oracleStats } from './lib/oracle.js';
+import { apiRequest, refresh, directStats } from './lib/direct.mjs';
 import { getCfClearance, jarBufferStats, keepBufferFull } from './lib/waf.js';
 import { log, bodySummary } from './lib/log.js';
 
@@ -120,16 +121,16 @@ const server = http.createServer(async (req, res) => {
       if (REFRESH_TOKEN && u.searchParams.get('token') !== REFRESH_TOKEN) {
         return send(res, 403, { error: 'bad token' });
       }
-      const ready = await rebuild();
-      return send(res, ready ? 200 : 503, { material: { mode: 'oracle', ready } });
+      const direct = await refresh().catch((e) => ({ error: String(e.message || e) }));
+      return send(res, direct.error ? 503 : 200, { material: { mode: 'direct', ...direct } });
     }
 
     if (u.pathname === '/load-material' && req.method === 'POST') {
-      const stats = oracleStats();
-      return send(res, stats.ready ? 200 : 503, {
-        ok: stats.ready,
-        extracted: false,
-        mode: 'oracle',
+      const stats = directStats();
+      return send(res, stats.hasKey ? 200 : 503, {
+        ok: stats.hasKey,
+        mode: 'direct',
+        ...stats,
       });
     }
 
@@ -141,7 +142,7 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         cookies.error = String(e.message || e);
       }
-      return send(res, 200, { status: 'ok', oracle: oracleStats(), cookies, jars: jarBufferStats() });
+      return send(res, 200, { status: 'ok', direct: directStats(), oracle: oracleStats(), cookies, jars: jarBufferStats() });
     }
 
     if (u.pathname === '/' || u.pathname === '') {
@@ -176,6 +177,9 @@ server.listen(PORT, () => {
 // solved from startup rather than on demand - otherwise the first request after a restart
 // waits a solve, and a burst after an idle spell waits several.
 keepBufferFull();
+// Warm the signing key at boot so the first client request is not the one paying for a
+// fresh jar plus a browser page load.
+refresh().catch((e) => log.error('site key warm-up failed', { error: String(e.message || e) }));
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
